@@ -1,0 +1,29 @@
+# System files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Logs
+*.log
+
+# Config and secrets
+.env
+.env.local
+
+# Dependencies
+node_modules/
+__pycache__/
+*.pyc
+
+# Virtual envs
+venv/
+env/
+.venv/
+
+# Environment specifics
+.idea/
+.vscode/
+
+# Docker
+.docker/

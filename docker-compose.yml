@@ -1,0 +1,270 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: ragn8n-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ragn8n}
+      POSTGRES_USER: ${POSTGRES_USER:-ragn8n}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ragn8n_secret}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    networks:
+      - ragn8n-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ragn8n}" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: ragn8n-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - ragn8n-network
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # MinIO S3 Storage
+  minio:
+    image: minio/minio:latest
+    container_name: ragn8n-minio
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${MINIO_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-minioadmin123}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    command: server /data --console-address ":9001"
+    networks:
+      - ragn8n-network
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:9000/minio/health/live" ]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  # Ollama LLM Engine
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ragn8n-ollama
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      - "11434:11434"
+    networks:
+      - ragn8n-network
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_MODELS: /root/.ollama/models
+    healthcheck:
+      test: [ "CMD", "wget", "--spider", "-q", "http://localhost:11434/api/tags" ]
+      interval: 30s
+      timeout: 30s
+      retries: 5
+      start_period: 60s
+    # For NVIDIA GPU support, uncomment the following line:
+    # runtime: nvidia
+
+    # Document Processing - Using Python with pdfplumber
+  document-processor:
+    build:
+      context: ./document-processor
+      dockerfile: Dockerfile
+    container_name: ragn8n-document-processor
+    restart: unless-stopped
+    volumes:
+      - ./document-processor:/app
+    ports:
+      - "8080:8080"
+    networks:
+      - ragn8n-network
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:8080/health" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # N8N Workflow Automation
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: ragn8n-n8n
+    restart: unless-stopped
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows
+    ports:
+      - "5678:5678"
+    networks:
+      - ragn8n-network
+    environment:
+      - N8N_HOST=0.0.0.0
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - NODE_ENV=production
+      - WEBHOOK_URL=http://n8n:5678
+      - GENERIC_TIMEZONE=UTC
+      - EXECUTIONS_DATA_SAVE_ON_ERROR=all
+      - EXECUTIONS_DATA_SAVE_ON_SUCCESS=all
+      - EXECUTIONS_DATA_SAVE_ON_PROGRESS=true
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-ragn8n}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-ragn8n}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD:-ragn8n_secret}
+      - QUEUE_BULL_REDIS_HOST=redis
+      - QUEUE_BULL_REDIS_PORT=6379
+      - QUEUE_BULL_REDIS_DB=0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "wget", "--spider", "-q", "http://localhost:5678/health" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Embedding Service (Custom Python)
+  embedding-service:
+    build:
+      context: ./embedding-service
+      dockerfile: Dockerfile
+    container_name: ragn8n-embedding
+    restart: unless-stopped
+    volumes:
+      - ./embedding-service:/app
+    ports:
+      - "8000:8000"
+    networks:
+      - ragn8n-network
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-ragn8n}
+      - POSTGRES_USER=${POSTGRES_USER:-ragn8n}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-ragn8n_secret}
+      - OLLAMA_HOST=ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:8000/health" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Web Interface
+  web-interface:
+    build:
+      context: ./web-interface
+      dockerfile: Dockerfile
+    container_name: ragn8n-web
+    restart: unless-stopped
+    volumes:
+      - ./web-interface:/app
+      - /app/node_modules
+    ports:
+      - "3000:3000"
+    networks:
+      - ragn8n-network
+    environment:
+      - NODE_ENV=production
+      - API_BASE_URL=http://n8n:5678
+      - MINIO_ENDPOINT=minio
+      - MINIO_PORT=9000
+      - MINIO_ACCESS_KEY=${MINIO_USER:-minioadmin}
+      - MINIO_SECRET_KEY=${MINIO_PASSWORD:-minioadmin123}
+      - MINIO_BUCKET=documents
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-ragn8n}
+      - POSTGRES_USER=${POSTGRES_USER:-ragn8n}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-ragn8n_secret}
+      - OLLAMA_HOST=ollama:11434
+      - EMBEDDING_SERVICE_URL=http://embedding-service:8000
+      - DOCKLING_URL=http://document-processor:8080
+    depends_on:
+      - n8n
+      - minio
+      - postgres
+    healthcheck:
+      test: [ "CMD", "wget", "--spider", "-q", "http://localhost:3000/api/health" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # MinIO Bucket Initialization
+  minio-init:
+    image: minio/mc:latest
+    container_name: ragn8n-minio-init
+    depends_on:
+      - minio
+    networks:
+      - ragn8n-network
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        sleep 10
+        mc alias set myminio http://minio:9000 ${MINIO_USER:-minioadmin} ${MINIO_PASSWORD:-minioadmin123}
+        mc mb myminio/documents --ignore-existing
+        mc anonymous set download myminio/documents
+        echo "MinIO initialized"
+
+  # PostgreSQL Schema Initialization
+  postgres-init:
+    image: postgres:16
+    container_name: ragn8n-postgres-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - ragn8n-network
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ragn8n}
+      POSTGRES_USER: ${POSTGRES_USER:-ragn8n}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-ragn8n_secret}
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        sleep 5
+        PGPASSWORD=${POSTGRES_PASSWORD:-ragn8n_secret} psql -h postgres -U ${POSTGRES_USER:-ragn8n} -d ${POSTGRES_DB:-ragn8n} -f /init/schema.sql
+    volumes:
+      - ./init/schema.sql:/init/schema.sql:ro
+
+networks:
+  ragn8n-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+  ollama_data:
+  n8n_data:
